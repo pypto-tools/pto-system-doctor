@@ -14,12 +14,14 @@ usage() {
   pto-system-doctor network [--quick|--fix|--no-color]
   pto-system-doctor disk report
   pto-system-doctor disk alert
+  pto-system-doctor disk quota {status|list|set|clear} --mount PATH
+  pto-system-doctor disk cleanup --preview [--root PATH]
   pto-system-doctor resource {status|evaluate|victims|daemon|lease|override|history}
   pto-system-doctor alert {status|worker|enqueue}
   pto-system-doctor systemd {status|install|enable|disable|uninstall}
 
 network  诊断 DNS、代理、出口、路由和主机负载，不修改系统配置
-disk     生成磁盘报告或在空间不足时向飞书告警
+disk     磁盘容量监控、用户配额管理、清理候选分析
 resource 低开销资源监控、审计和分级保护
 alert    本地告警队列与独立飞书发送进程
 systemd  显式管理磁盘、资源和告警运行单元（修改系统时需要 root）
@@ -27,7 +29,22 @@ EOF
 }
 case "${1:-}" in
   network) shift; exec "$APP_DIR/network.sh" "$@" ;;
-  disk) shift; exec "$APP_DIR/disk.sh" "$@" ;;
+  disk)
+    shift
+    case "${1:-}" in
+      quota|cleanup)
+        cmd="$1"
+        shift
+        # Use the launcher's runtime directory even in a renamed source checkout.
+        PTO_TOOL_ROOT="$(cd "$TOOL_ROOT" && pwd)"
+        export PTO_TOOL_ROOT
+        cd "$APP_DIR"
+        if [[ "$cmd" == cleanup ]]; then
+          exec timeout -k 5s 130s nice -n 19 ionice -c 3 python3 -B -m modules.disk_cleanup "$@"
+        fi
+        exec python3 -B -m "modules.disk_$cmd" "$@" ;;
+    esac
+    exec "$APP_DIR/disk.sh" "$@" ;;
   resource) shift; export PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}"; cd "$APP_DIR"; exec python3 -m modules.resource.cli "$@" ;;
   alert) shift; export PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}"; cd "$APP_DIR"; exec python3 -m modules.alert.cli "$@" ;;
   systemd) shift; exec "$APP_DIR/systemd-manage.sh" "$@" ;;

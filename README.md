@@ -16,6 +16,8 @@ pto-system-doctor network --quick      # 跳过慢速出口、代理和测速探
 pto-system-doctor network --fix        # 汇总建议修复命令，但不自动执行
 pto-system-doctor disk report          # 生成并排队（兼容配置可直发）磁盘报告
 pto-system-doctor disk alert           # 低于阈值时生成并排队告警
+pto-system-doctor disk quota status --mount /data       # 查询用户配额是否启用
+pto-system-doctor disk cleanup --preview --root /data/pyptouser --require-mount /data
 pto-system-doctor resource status      # 轻量只读资源快照
 pto-system-doctor resource evaluate    # 深度任务归属和候选预览
 pto-system-doctor resource victims     # 列出受管任务资源占用
@@ -66,6 +68,10 @@ timer/service。
 详细设计见 [RESOURCE_GUARD.md](docs/RESOURCE_GUARD.md)。
 
 ## 磁盘和飞书配置
+
+[磁盘配额和清理分析](docs/disk-maintenance.md) 供管理员按需使用。配额查询直接读取
+内核记录，安装时不会启用配额或给用户设置上限。清理分析只列候选文件、属主和占用，
+不删除文件。这两个功能都不触发定时任务或飞书通知。
 
 编辑 `config/system-doctor.conf`：
 

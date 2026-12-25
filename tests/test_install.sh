@@ -27,6 +27,43 @@ grep -q '/home/pypto-tools/pto-system-doctor/state' \
 "$BIN_DIR/pto-system-doctor" --help | grep -q 'resource'
 "$BIN_DIR/pto-system-doctor" network --help | grep -q '网络诊断'
 "$BIN_DIR/pto-system-doctor" disk --help | grep -q 'disk'
+[[ -f "$TOOL_ROOT/app/docs/disk-maintenance.md" ]]
+[[ ! -e "$TOOL_ROOT/state/disk-quota.lock" && ! -e "$TOOL_ROOT/state/disk-cleanup.lock" ]]
+# Verify the installed entry points using an ordinary temporary directory.
+if "$BIN_DIR/pto-system-doctor" disk quota status --mount "$TEST_ROOT" --json > "$TEST_ROOT/quota"; then
+  echo "quota accepted a non-mount" >&2
+  exit 1
+fi
+grep -q '"error"' "$TEST_ROOT/quota"
+sample="$TEST_ROOT/candidates"
+package="Ascend-cann_9.2.0_linux-aarch64.run"
+mkdir -p "$sample/keep" "$sample/torch-air" "$sample/reserved-user"
+for dir in "$sample" "$sample/keep" "$sample/torch-air" "$sample/reserved-user"; do
+  printf 'sample\n' > "$dir/$package"
+done
+printf 'ROOTS="%s"\nEXCLUDE_PATHS="%s/keep"\nEXCLUDE_USERS="reserved-user"\n' \
+  "$sample" "$sample" > "$TOOL_ROOT/config/disk-cleanup.conf"
+"$BIN_DIR/pto-system-doctor" disk cleanup --preview --files --json > "$TEST_ROOT/cleanup"
+# A checkout can have any directory name. Its exclusions and lock must stay local.
+checkout="$TEST_ROOT/renamed-source"
+cp -R "$TOOL_ROOT/app" "$checkout"
+mkdir -p "$checkout/runtime/config"
+cp "$TOOL_ROOT/config/disk-cleanup.conf" "$checkout/runtime/config/"
+env -u PTO_TOOL_ROOT "$checkout/pto-system-doctor" disk cleanup --preview --files --json > "$TEST_ROOT/from-source"
+cmp "$TEST_ROOT/cleanup" "$TEST_ROOT/from-source"
+[[ -f "$checkout/runtime/state/disk-cleanup.lock" ]]
+python3 - "$TEST_ROOT/cleanup" "$sample/$package" <<'PY'
+import json, sys
+from pathlib import Path
+result = json.loads(Path(sys.argv[1]).read_text())
+package = Path(sys.argv[2])
+assert result['preview'] and result['complete'] and not result['hashed_bytes']
+assert [row['path'] for row in result['rows']] == [str(package)]
+assert result['review_bytes'] == package.stat().st_blocks * 512
+assert result['low_risk_bytes'] == 0
+assert package.read_bytes() == b'sample\n'
+assert len(list(package.parent.rglob('*.run'))) == 4
+PY
 "$BIN_DIR/pto-system-doctor" resource config-validate | grep -q 'configuration valid'
 "$BIN_DIR/pto-system-doctor" resource status | grep -q '^mode:'
 "$BIN_DIR/pto-system-doctor" alert status | grep -q '"pending"'
@@ -38,6 +75,7 @@ printf 'stale\n' > "$TOOL_ROOT/app/stale"
 "$REPO_DIR/install.sh" --tools-root "$TOOLS_ROOT" --bin-dir "$BIN_DIR" --init-config >/dev/null
 grep -qx 'FEISHU_WEBHOOK="preserved"' "$CONFIG"
 grep -qx 'ACTION_MODE="observe"' "$RESOURCE_CONFIG"
+grep -qx 'EXCLUDE_USERS="reserved-user"' "$TOOL_ROOT/config/disk-cleanup.conf"
 grep -qx state "$TOOL_ROOT/state/last_alert"
 [[ ! -e "$TOOL_ROOT/app/stale" ]]
 
