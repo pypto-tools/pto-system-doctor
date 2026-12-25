@@ -31,6 +31,16 @@ Use read-only system commands such as `df -h` and scoped `du` commands. Do not u
 directly sends one under a compatibility configuration.
 Avoid broad or expensive `du` scans unless the user requests consumer analysis.
 
+Use `pto-system-doctor disk quota status --mount /data` to check ext4 user quota support.
+When active, `disk quota list --mount /data` reads the per-UID records. Neither command runs a directory
+scan. Keep `set` and `clear` in preview mode unless the user explicitly authorizes applying a change
+for a specific account and mount. The command never enables filesystem quotas.
+
+For cleanup analysis, use `disk cleanup --preview --root /data/pyptouser --require-mount /data`
+with the requested scope and exclusions. Check for partial results. Use `--files` to inspect individual
+paths. Keep content hashing off unless requested. Treat groups as estimates and verify ownership,
+running jobs and retention needs before any separate cleanup. See `docs/disk-maintenance.md`.
+
 ### Send or test disk notifications
 
 - Run `pto-system-doctor disk report` only when the user explicitly requests a Feishu disk report or an

@@ -18,7 +18,7 @@ set -euo pipefail
 MODE="${1:-report}"
 case "$MODE" in
     report|alert) ;;
-    -h|--help) echo "用法：pto-system-doctor disk {report|alert}"; exit 0 ;;
+    -h|--help) echo "用法：pto-system-doctor disk {report|alert|quota|cleanup}，quota、cleanup 支持 --help"; exit 0 ;;
     *) echo "未知磁盘操作：$MODE" >&2; exit 2 ;;
 esac
 
