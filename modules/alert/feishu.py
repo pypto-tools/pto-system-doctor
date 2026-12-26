@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from modules.alert.disk_report import disk_card
 from modules.common import DoctorError, format_size, parse_bool, parse_data_config
 
 
@@ -311,19 +312,32 @@ class FeishuClient:
         title = str(event.get("title", "系统诊断告警"))
         if self.config.keyword:
             title = f"{self.config.keyword} {title}"
-        content = render_message(event)
-        card = {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "template": "red"
-                if str(event.get("severity", "")).lower() == "critical"
-                else "orange",
-                "title": {"tag": "plain_text", "content": title[:1000]},
-            },
-            "elements": [
-                {"tag": "div", "text": {"tag": "lark_md", "content": content}}
-            ],
-        }
+        details = event.get("details")
+        report = details.get("disk_report") if isinstance(details, dict) else None
+        card = None
+        if event.get("source") == "disk" and isinstance(report, dict):
+            try:
+                card = disk_card(
+                    title, event.get("severity"), report, event.get("advice", [])
+                )
+            except (KeyError, TypeError, ValueError, AttributeError):
+                # The plain body is also readable by older workers. A malformed
+                # optional layout must not stall the rest of the spool.
+                pass
+        if card is None:
+            content = render_message(event)
+            card = {
+                "config": {"wide_screen_mode": True},
+                "header": {
+                    "template": "red"
+                    if str(event.get("severity", "")).lower() == "critical"
+                    else "orange",
+                    "title": {"tag": "plain_text", "content": title[:1000]},
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": content}}
+                ],
+            }
         url = (
             f"{BASE}/im/v1/messages?receive_id_type={self.config.receive_type}"
         )

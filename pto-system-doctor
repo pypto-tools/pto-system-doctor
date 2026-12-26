@@ -14,6 +14,7 @@ usage() {
   pto-system-doctor network [--quick|--fix|--no-color]
   pto-system-doctor disk report
   pto-system-doctor disk alert
+  pto-system-doctor disk hourly --mount PATH:WARN_GiB:CRITICAL_GiB [--enqueue]
   pto-system-doctor disk quota {status|list|set|clear} --mount PATH
   pto-system-doctor disk cleanup --preview [--root PATH]
   pto-system-doctor resource {status|evaluate|victims|daemon|lease|override|history}
@@ -32,7 +33,7 @@ case "${1:-}" in
   disk)
     shift
     case "${1:-}" in
-      quota|cleanup)
+      hourly|quota|cleanup)
         cmd="$1"
         shift
         # Use the launcher's runtime directory even in a renamed source checkout.

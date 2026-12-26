@@ -8,7 +8,7 @@
 #                            #   free threshold (MOUNT_POINT + EXTRA_ALERT_MOUNTS),
 #                            #   with cooldown
 #
-# Every message embeds a full `df -h` overview of all real + tmpfs filesystems.
+# The Feishu card folds the filesystem overview behind the summary.
 #
 # Designed to run as root (needs to du into other users' 0700 home dirs).
 # Triggered by systemd timers; it runs once and exits (not a daemon).
@@ -18,7 +18,7 @@ set -euo pipefail
 MODE="${1:-report}"
 case "$MODE" in
     report|alert) ;;
-    -h|--help) echo "用法：pto-system-doctor disk {report|alert|quota|cleanup}，quota、cleanup 支持 --help"; exit 0 ;;
+    -h|--help) echo "用法：pto-system-doctor disk {report|alert|hourly|quota|cleanup}，hourly、quota、cleanup 支持 --help"; exit 0 ;;
     *) echo "未知磁盘操作：$MODE" >&2; exit 2 ;;
 esac
 
@@ -46,6 +46,8 @@ STATE_DIR="$UNIFIED_STATE_DIR"
 LOG_FILE="$UNIFIED_LOG_FILE"
 
 mkdir -p "$STATE_DIR" "$LOG_DIR"
+# The Python entry points run from the application directory.
+STATE_DIR="$(cd "$STATE_DIR" && pwd)"
 
 log() {
     # Append a timestamped line to the log file and stderr.
@@ -55,113 +57,114 @@ log() {
     echo "$line" >&2
 }
 
-# --- 1. Read filesystem usage ------------------------------------------------
-# df -P gives portable single-line output: Filesystem Size Used Avail Use% Mounted
-read -r FS_SIZE FS_USED FS_AVAIL FS_USEPCT < <(
-    df -P "$MOUNT_POINT" | awk 'NR==2 {gsub("%","",$5); print $2, $3, $4, $5}'
-)
-FREE_PCT=$(( 100 - FS_USEPCT ))
+# Serialize the threshold check, scan and publication so overlapping timers
+# cannot send the same alert or run two independent pools of du processes.
+exec 9>>"$STATE_DIR/disk-monitor.lock"
+flock -n 9 || { log "disk report already in progress"; exit 1; }
 
-# Human-readable strings for the message.
-read -r H_SIZE H_USED H_AVAIL < <(
-    df -h "$MOUNT_POINT" | awk 'NR==2 {print $2, $3, $4}'
-)
-
-log "usage: used=${FS_USEPCT}% free=${FREE_PCT}% (avail ${H_AVAIL} of ${H_SIZE})"
-
-# Full-system overview: every real (/dev/*) and tmpfs filesystem, as `df -h`
-# prints it. Included verbatim in every message so readers see the whole box,
-# not just the monitored mount.
-DF_OVERVIEW="$(df -h | awk 'NR==1 || $1 ~ /^\/dev\// || $1 == "tmpfs"')"
-
-# --- 2. Decide whether to send -----------------------------------------------
-# Each entry below is checked for low free space; MOUNT_POINT plus every
-# "mount:threshold" in EXTRA_ALERT_MOUNTS. Any mount under its threshold trips
-# the alert. ALERT_DETAIL collects one line per tripped mount for the message.
 IS_ALERT=0
-ALERT_DETAIL=""
-
+MOUNT_ARGS=()
+ALERT_MOUNTS=()
 check_mount() {
-    # $1 = mount point, $2 = free-percent threshold.
-    local mp="$1" thr="$2"
-    local usepct freepct ha
-    usepct=$(df -P "$mp" 2>/dev/null | awk 'NR==2 {gsub("%","",$5); print $5}')
-    [ -n "$usepct" ] || { log "skip ${mp}: df returned nothing"; return; }
-    freepct=$(( 100 - usepct ))
-    ha=$(df -h "$mp" | awk 'NR==2 {print $4}')
-    log "usage ${mp}: used=${usepct}% free=${freepct}% (avail ${ha}) thr=${thr}%"
-    if [ "$freepct" -lt "$thr" ]; then
+    local mp="$1" thr="$2" total used avail usepct freepct bytes limit low=0
+    if [[ -n "${DISK_ALERT_SSH_ADDRESS:-}" ]] && ! mountpoint -q -- "$mp"; then
+        log "skip ${mp}: not mounted"
+        return 0
+    fi
+    if ! read -r total used avail usepct < <(df -Ph -- "$mp" 2>/dev/null |
+            awk 'NR==2 {gsub("%","",$5); print $2, $3, $4, $5}'); then
+        log "skip ${mp}: df failed"
+        return 0
+    fi
+    [[ "$usepct" =~ ^[0-9]+$ ]] || { log "invalid usage for $mp"; return 1; }
+    freepct=$((100 - usepct))
+    if [[ "$thr" =~ ^([1-9][0-9]{0,8})GiB$ ]]; then
+        limit=$((BASH_REMATCH[1] * 1073741824))
+        if ! bytes=$(df -P -B1 -- "$mp" | awk 'NR==2 {print $4}'); then
+            log "skip ${mp}: cannot read available bytes"
+            return 0
+        fi
+        [[ "$bytes" =~ ^-?[0-9]+$ ]] || { log "invalid available space for $mp"; return 1; }
+        (( bytes >= 0 )) || bytes=0
+        (( bytes >= limit )) || low=1
+        avail="$((bytes / 1073741824)).$((bytes % 1073741824 * 10 / 1073741824)) GiB"
+    elif [[ "$thr" =~ ^(0|[1-9][0-9]?|100)$ ]]; then
+        (( freepct >= thr )) || low=1
+        thr+="%"
+    else
+        log "invalid threshold for $mp"
+        return 1
+    fi
+    log "usage $mp: free=$freepct% (avail $avail) thr=$thr"
+    MOUNT_ARGS+=(--mount "$mp" "$total" "$used" "$avail" "$freepct" "$thr" "$low")
+    if (( low )); then
         IS_ALERT=1
-        ALERT_DETAIL="${ALERT_DETAIL}  • ${mp}  剩余 ${ha} (${freepct}%) < ${thr}%
-"
+        ALERT_MOUNTS+=("$mp")
     fi
 }
 
-check_mount "$MOUNT_POINT" "$THRESHOLD_PCT"
-for spec in ${EXTRA_ALERT_MOUNTS:-}; do
-    check_mount "${spec%%:*}" "${spec##*:}"
+if [[ -n "${THRESHOLD_GIB:-}" ]]; then
+    check_mount "$MOUNT_POINT" "${THRESHOLD_GIB}GiB"
+else
+    check_mount "$MOUNT_POINT" "$THRESHOLD_PCT"
+fi
+read -r -a extra <<< "${EXTRA_ALERT_MOUNTS:-}"
+for spec in "${extra[@]}"; do
+    check_mount "${spec%:*}" "${spec##*:}"
 done
+(( ${#MOUNT_ARGS[@]} )) || { log "no readable mounts"; exit 1; }
 
-if [ "$MODE" = "alert" ]; then
-    if [ "$IS_ALERT" -eq 0 ]; then
-        log "all monitored mounts above threshold, no alert."
-        exit 0
-    fi
-    # Cooldown: skip if we alerted recently.
-    STAMP="$STATE_DIR/last_alert"
-    if [ "${ALERT_COOLDOWN_HOURS:-0}" -gt 0 ] && [ -f "$STAMP" ]; then
-        last=$(cat "$STAMP" 2>/dev/null || echo 0)
+STAMP="$STATE_DIR/last_alert"
+cooldown="${ALERT_COOLDOWN_HOURS:-0}"
+[[ "$cooldown" =~ ^(0|[1-9][0-9]{0,5})$ ]] || { log "invalid cooldown"; exit 1; }
+if [[ "$MODE" == alert ]]; then
+    (( IS_ALERT )) || { log "all monitored mounts above threshold, no alert."; exit 0; }
+    if (( cooldown )) && [[ -f "$STAMP" ]]; then
+        last=$(cat "$STAMP" 2>/dev/null || true)
         now=$(date +%s)
-        if [ $(( now - last )) -lt $(( ALERT_COOLDOWN_HOURS * 3600 )) ]; then
-            log "within cooldown (${ALERT_COOLDOWN_HOURS}h), skip alert."
+        if [[ "$last" =~ ^[1-9][0-9]{0,11}$ ]] && (( now >= last && now - last < cooldown * 3600 )); then
+            log "within cooldown (${cooldown}h), skip alert."
             exit 0
         fi
     fi
 fi
 
-# --- 3. Top N consumers ------------------------------------------------------
-log "scanning ${SCAN_DIR} for top ${TOP_N} consumers (timeout ${DU_TIMEOUT}s)..."
-SCAN_TARGETS=()
-for scan_dir in "${SCAN_DIR}"/*/; do
-    [ -d "$scan_dir" ] || continue
-    scan_name="${scan_dir%/}"
-    scan_name="${scan_name##*/}"
-    if [ "$scan_name" = "pyptouser" ]; then
-        for user_dir in "${scan_dir}"*/; do
-            [ -d "$user_dir" ] && SCAN_TARGETS+=("$user_dir")
-        done
-    else
-        SCAN_TARGETS+=("$scan_dir")
-    fi
-done
-
-if [ "${#SCAN_TARGETS[@]}" -eq 0 ]; then
-    TOP_RAW=""
+# The timeout covers discovery and all workers, including scans of several disks.
+SCAN_WORKERS="${SCAN_WORKERS:-2}"
+[[ "$SCAN_WORKERS" =~ ^[1-4]$ && "$DU_TIMEOUT" =~ ^[1-9][0-9]{0,5}$ && "$TOP_N" =~ ^[1-9][0-9]{0,3}$ ]] ||
+    { log "invalid SCAN_WORKERS (1-4), DU_TIMEOUT or TOP_N"; exit 1; }
+if [[ "$MODE" == alert && -n "${DISK_ALERT_SSH_ADDRESS:-}" ]]; then
+    roots=("${ALERT_MOUNTS[@]}")
 else
-    TOP_RAW="$(timeout "${DU_TIMEOUT}" du -sh -- "${SCAN_TARGETS[@]}" 2>/dev/null \
-        | sort -rh | head -n "${TOP_N}" || true)"
+    [[ "$SCAN_DIR" == /* ]] || { log "SCAN_DIR must be absolute"; exit 1; }
+    roots=("$SCAN_DIR")
 fi
+SCAN_FILE="$(mktemp "$(cd "$TMPDIR" && pwd)/disk-scan.XXXXXXXX")"
+trap 'rm -f -- "$SCAN_FILE"' EXIT
+log "scanning ${roots[*]} (timeout ${DU_TIMEOUT}s, $SCAN_WORKERS workers)"
+SCAN_RC=0
+(
+    cd "$SCRIPT_DIR"
+    exec timeout --kill-after=5 "$DU_TIMEOUT" nice -n 19 ionice -c 3 \
+        python3 -B -m modules.disk_scan "$SCAN_WORKERS" "${roots[@]}"
+) > "$SCAN_FILE" || SCAN_RC=$?
 
-if [ -z "$TOP_RAW" ]; then
-    TOP_LIST="(scan returned nothing or timed out)"
-else
-    # Format: "  1. name   123G"
-    TOP_LIST="$(echo "$TOP_RAW" | awk '{
-        n=split($2, parts, "/"); name=parts[n-1];
-        printf "  %2d. %-18s %s\n", NR, name, $1
-    }')"
-fi
+log "scan finished: status=${SCAN_RC}"
+DF_OVERVIEW="$(df -h -l | awk '
+    NR==1 || $1 ~ /^\/dev\// || $1 == "tmpfs" {
+        if (++n <= 256) print
+        else if (n == 257) print "明细过长，部分内容已省略。"
+    }')" || DF_OVERVIEW=""
 
 # --- 4. Compose message ------------------------------------------------------
 NOW="$(date '+%Y-%m-%d %H:%M')"
-KW="${FEISHU_KEYWORD:+${FEISHU_KEYWORD} }"   # prefix keyword if configured
 # Prefer the configured public address: a host behind NAT cannot infer its
 # externally assigned address from a local network interface.
 PUBLIC_IP="${SERVER_PUBLIC_IP:-}"
-if [ -z "$PUBLIC_IP" ]; then
+if [[ -z "$PUBLIC_IP" && -z "${DISK_ALERT_SSH_ADDRESS:-}" ]]; then
     PUBLIC_IP="$(curl -4 -fsS --max-time 3 --noproxy '*' https://api.ipify.org 2>/dev/null || true)"
 fi
-if ! python3 - "$PUBLIC_IP" <<'PY'
+if [[ -z "${DISK_ALERT_SSH_ADDRESS:-}" ]] && ! python3 - "$PUBLIC_IP" <<'PY'
 import ipaddress
 import sys
 
@@ -176,59 +179,34 @@ then
     PUBLIC_IP="未获取"
 fi
 
-if [ "$IS_ALERT" -eq 1 ]; then
-    HEADER="⚠️ ${KW}磁盘紧急告警"
-    ALERT_BLOCK="触发告警的挂载点：
-${ALERT_DETAIL}"
-    ADVICE="🚨 上述挂载点空间不足，请相关同学立即清理 build/缓存/旧 checkpoint，或迁移数据到其他分区！"
-else
-    HEADER="📊 ${KW}磁盘周报  ${MOUNT_POINT}"
-    ALERT_BLOCK=""
-    ADVICE="👉 建议占用前列的同学清理 build_output/缓存/旧 checkpoint 等无用数据；剩余低于 ${THRESHOLD_PCT}% 将触发紧急告警。"
-fi
+disk_notification() (
+    cd "$SCRIPT_DIR"
+    printf '%s' "$DF_OVERVIEW" | python3 -B -m modules.alert.disk_report "${MOUNT_ARGS[@]}" \
+        --when="$NOW" --ip="$PUBLIC_IP" --mode="$MODE" --scan="${roots[*]}" \
+        --keyword="${FEISHU_KEYWORD:-}" --ssh="${DISK_ALERT_SSH_ADDRESS:-}" \
+        --results "$SCAN_FILE" --status "$SCAN_RC" --timeout "$DU_TIMEOUT" --top "$TOP_N" "$@"
+)
 
-MESSAGE="${HEADER}    ${NOW}
-服务器公网 IP：${PUBLIC_IP}
-${ALERT_BLOCK}全盘概览（df -h）：
-${DF_OVERVIEW}
-
-${MOUNT_POINT} 容量 ${H_SIZE} / 已用 ${H_USED} (${FS_USEPCT}%) / 剩余 ${H_AVAIL} (${FREE_PCT}%)
-
-${SCAN_DIR} 占用 Top ${TOP_N}：
-${TOP_LIST}
-
-${ADVICE}"
-
-# --- 5. Send to Feishu -------------------------------------------------------
-if [ "${ALERT_DELIVERY:-direct}" = "queue" ]; then
-    export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
-    if PTO_TOOL_ROOT="$TOOL_ROOT" python3 -m modules.alert.cli enqueue \
-        --source disk \
-        --severity "$([ "$IS_ALERT" -eq 1 ] && echo critical || echo info)" \
-        --title "$HEADER" \
-        --body "$MESSAGE" \
-        --dedupe-key "disk-${MODE}" \
-        --cooldown "$(( ${ALERT_COOLDOWN_HOURS:-0} * 3600 ))" >/dev/null; then
-        log "queued ${MODE} message for asynchronous delivery."
-        exit 0
+record_alert() {
+    if (( IS_ALERT )); then
+        date +%s > "$STAMP"
     fi
-    log "failed to queue ${MODE} message."
-    exit 1
+}
+
+if [ "${ALERT_DELIVERY:-direct}" = "queue" ]; then
+    disk_notification --queue "$STATE_DIR" --cooldown "$((cooldown * 3600))" >/dev/null
+    record_alert
+    log "queued ${MODE} message for asynchronous delivery."
+    exit 0
 fi
 
+MESSAGE="$(disk_notification)"
 send_feishu_once() {
-    local text="$1"
-    # Build JSON safely with a here-doc + python for escaping.
-    local payload
-    payload=$(TEXT="$text" python3 -c '
-import json, os
-print(json.dumps({"msg_type": "text", "content": {"text": os.environ["TEXT"]}}))
-')
+    local payload="$1"
     local resp
     resp=$(curl -sS -m 15 -X POST "$FEISHU_WEBHOOK" \
         -H 'Content-Type: application/json' \
-        -d "$payload" 2>&1) || { log "curl failed: $resp"; return 1; }
-    log "feishu response: $resp"
+        -d "$payload" 2>/dev/null) || { log "Feishu request failed"; return 1; }
     # Feishu returns {"code":0,...} or {"StatusCode":0,...} on success.
     echo "$resp" | grep -Eq '"(code|StatusCode)" *: *0' || { log "feishu send NOT ok"; return 1; }
     return 0
@@ -281,9 +259,7 @@ send_feishu() {
 log "sending ${MODE} message to Feishu..."
 if send_feishu "$MESSAGE"; then
     log "sent ok."
-    if [ "$IS_ALERT" -eq 1 ]; then
-        date +%s >"$STATE_DIR/last_alert"
-    fi
+    record_alert
 else
     log "send failed."
     exit 1

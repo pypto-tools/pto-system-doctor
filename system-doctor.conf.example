@@ -4,7 +4,12 @@
 MOUNT_POINT="/"
 SCAN_DIR="/home"
 THRESHOLD_PCT=10
-EXTRA_ALERT_MOUNTS="/:5"
+# To use free GiB instead of percent on the primary mount, set THRESHOLD_GIB=200.
+# Extra mounts accept either unit, e.g. "/home:10 /data/disk2:400GiB".
+EXTRA_ALERT_MOUNTS=""
+# Optional SSH label. When set, require real mounts, skip public IP lookup and
+# scope alert scans to affected mounts. Reports still scan SCAN_DIR.
+DISK_ALERT_SSH_ADDRESS=""
 TOP_N=20
 # Set this on hosts behind NAT. If empty, the disk reporter tries a direct
 # request to api.ipify.org; it never uses an HTTP proxy for this lookup.
@@ -37,7 +42,11 @@ FEISHU_RETRY_DELAYS="5 30 120"
 # Existing configurations without this key retain direct delivery for compatibility.
 ALERT_DELIVERY="queue"
 
+# Overall wall-clock budget for the directory scan. A finished report states how
+# many directories were covered; on expiry the message lists the unscanned ones.
 DU_TIMEOUT=1800
+# Low-priority directory scans share this many workers across all mounts (1-4).
+SCAN_WORKERS=2
 ALERT_COOLDOWN_HOURS=20
 
 # LOG_FILE and STATE_DIR default to the unified logs/ and state/ directories.
