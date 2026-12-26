@@ -27,6 +27,12 @@ grep -q '/home/pypto-tools/pto-system-doctor/state' \
 "$BIN_DIR/pto-system-doctor" --help | grep -q 'resource'
 "$BIN_DIR/pto-system-doctor" network --help | grep -q '网络诊断'
 "$BIN_DIR/pto-system-doctor" disk --help | grep -q 'disk'
+# The new command defaults to a preview even when a requested disk is missing.
+"$BIN_DIR/pto-system-doctor" disk hourly --mount "$TEST_ROOT:200:100" > "$TEST_ROOT/hourly"
+grep -q '未挂载' "$TEST_ROOT/hourly"
+[[ ! -e "$TOOL_ROOT/state/disk-hourly.json" ]]
+[[ -f "$TOOL_ROOT/app/docs/disk-hourly-timer.conf" ]]
+[[ -f "$TOOL_ROOT/app/docs/disk-hourly-service.conf" ]]
 [[ -f "$TOOL_ROOT/app/docs/disk-maintenance.md" ]]
 [[ ! -e "$TOOL_ROOT/state/disk-quota.lock" && ! -e "$TOOL_ROOT/state/disk-cleanup.lock" ]]
 # Verify the installed entry points using an ordinary temporary directory.
@@ -204,9 +210,79 @@ import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as payload:
-    assert "服务器公网 IP：8.8.8.8" in json.load(payload)["content"]["text"]
+    message = json.load(payload)
+assert message["msg_type"] == "interactive"
+assert message["card"]["body"]["elements"][-1]["expanded"] is False
+text = json.dumps(message["card"]["body"]["elements"][:-1], ensure_ascii=False)
+assert "服务器公网 IP：8.8.8.8" in text
+assert "扫描覆盖：3/3 个目录" in text
 PY
 ! grep -q 'pyptouser' "$USER_SCAN_PAYLOAD"
+
+# A target that never finishes is reported as unscanned without hiding the rest.
+PARTIAL_SCAN="$TEST_ROOT/partial-scan"
+PARTIAL_STATE="$TEST_ROOT/partial-state"
+PARTIAL_LOGS="$TEST_ROOT/partial-logs"
+PARTIAL_PAYLOAD="$TEST_ROOT/partial-payload"
+mkdir -p "$PARTIAL_SCAN/fast" "$PARTIAL_SCAN/slow" \
+  "$PARTIAL_STATE" "$PARTIAL_LOGS"
+dd if=/dev/zero of="$PARTIAL_SCAN/fast/data" bs=4096 count=1 status=none
+dd if=/dev/zero of="$PARTIAL_SCAN/slow/data" bs=4096 count=1 status=none
+printf '%s\n' \
+  'MOUNT_POINT="/"' \
+  "SCAN_DIR=\"$PARTIAL_SCAN\"" \
+  'THRESHOLD_PCT=1' \
+  'EXTRA_ALERT_MOUNTS=""' \
+  'TOP_N=10' \
+  'FEISHU_WEBHOOK="https://example.invalid/webhook"' \
+  'FEISHU_KEYWORD=""' \
+  'SERVER_PUBLIC_IP="8.8.8.8"' \
+  'FEISHU_MAX_ATTEMPTS=1' \
+  'FEISHU_RETRY_DELAYS=""' \
+  'DU_TIMEOUT=2' \
+  'ALERT_COOLDOWN_HOURS=0' >"$TEST_ROOT/partial.conf"
+mkdir "$TEST_ROOT/mock-bin"
+cat > "$TEST_ROOT/mock-bin/du" <<'MOCK'
+#!/bin/bash
+case "$*" in
+  */partial-scan/slow) exec sleep 30 ;;
+  *) exec /usr/bin/du "$@" ;;
+esac
+MOCK
+chmod +x "$TEST_ROOT/mock-bin/du"
+curl() {
+  local payload=""
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "-d" ]]; then
+      payload="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  printf '%s\n' "$payload" >"$PARTIAL_PAYLOAD"
+  echo '{"code":0,"msg":"success"}'
+}
+export -f curl
+PATH="$TEST_ROOT/mock-bin:$PATH" PTO_CONFIG_FILE="$TEST_ROOT/partial.conf" STATE_DIR="$PARTIAL_STATE" \
+  LOG_DIR="$PARTIAL_LOGS" PARTIAL_PAYLOAD="$PARTIAL_PAYLOAD" \
+  "$REPO_DIR/disk.sh" report >/dev/null 2>&1
+unset -f curl
+python3 - "$PARTIAL_PAYLOAD" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as payload:
+    message = json.load(payload)
+assert message["msg_type"] == "interactive"
+assert message["card"]["body"]["elements"][-1]["expanded"] is False
+text = json.dumps(message["card"]["body"]["elements"][:-1], ensure_ascii=False)
+assert "扫描未完成（超时 2s）" in text, text
+assert "1/2 个目录" in text, text
+assert "未扫：slow" in text, text
+assert "fast" in text, text
+PY
+grep -q 'status=124' "$PARTIAL_LOGS/disk-monitor.log"
 
 MIGRATION_ROOT="$TEST_ROOT/migration-tools"
 mkdir -p "$MIGRATION_ROOT/system-doctor/config" "$MIGRATION_ROOT/system-doctor/state"

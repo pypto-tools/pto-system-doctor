@@ -16,6 +16,7 @@ pto-system-doctor network --quick      # 跳过慢速出口、代理和测速探
 pto-system-doctor network --fix        # 汇总建议修复命令，但不自动执行
 pto-system-doctor disk report          # 生成并排队（兼容配置可直发）磁盘报告
 pto-system-doctor disk alert           # 低于阈值时生成并排队告警
+pto-system-doctor disk hourly --mount /data:200:100      # 只预览容量和快照
 pto-system-doctor disk quota status --mount /data       # 查询用户配额是否启用
 pto-system-doctor disk cleanup --preview --root /data/pyptouser --require-mount /data
 pto-system-doctor resource status      # 轻量只读资源快照
@@ -73,6 +74,10 @@ timer/service。
 内核记录，安装时不会启用配额或给用户设置上限。清理分析只列候选文件、属主和占用，
 不删除文件。这两个功能都不触发定时任务或飞书通知。
 
+共享开发机可选用 [每小时轻量磁盘检查](docs/disk-hourly.md)。运行
+`pto-system-doctor disk hourly --mount /data:200:100 --mount /data/disk2:400:200`
+可预览阈值和已有用量快照。默认不扫描目录或发送消息。定时器与服务的覆盖示例需要单独启用。
+
 编辑 `config/system-doctor.conf`：
 
 ```bash
@@ -92,14 +97,33 @@ FEISHU_DOCX_TOKEN=""
 # FEISHU_WIKI_TOKEN=""
 FEISHU_MAX_ATTEMPTS=4
 FEISHU_RETRY_DELAYS="5 30 120"
+SCAN_WORKERS=2
 DU_TIMEOUT=1800
 ALERT_COOLDOWN_HOURS=20
 ALERT_DELIVERY="queue"
 ```
 
-磁盘报告默认统计 `SCAN_DIR` 下的一级目录；若其中存在 `pyptouser`，则展开统计该目录下
-每个用户子目录的占用，不把所有用户合并为一个 `pyptouser` 项。
-报告和告警都会携带服务器公网 IP。配置了 `SERVER_PUBLIC_IP` 时直接使用该值；未配置时
+主盘按剩余百分比告警。可改用 `THRESHOLD_GIB=200`，设置后优先于 `THRESHOLD_PCT`。
+附加盘可混用两种单位，如 `EXTRA_ALERT_MOUNTS="/home:10 /data/disk2:400GiB"`。
+剩余容量严格低于告警线时触发。普通告警和周报均扫描 `SCAN_DIR`。需要按告警盘统计时，
+设置 `DISK_ALERT_SSH_ADDRESS="host.example:22"`，卡片将显示这个地址并跳过公网查询。
+此模式要求监测路径是实际挂载点，`disk alert` 只扫描低于阈值的盘，周报仍使用 `SCAN_DIR`。
+
+目录排名统计一级非隐藏目录，遇到 `pyptouser` 或 `users` 会展开一层。枚举时跳过符号链接
+和子挂载点，单个目录用 `du -x` 统计。目录之间的硬链接或同设备绑定挂载可能重复计数，
+目录合计与文件系统已用空间可能不同。排名反映目录占用，按账号查询请用已启用的配额记录。
+
+扫描以低 CPU 和 I/O 优先级运行，默认并发 2 路，`SCAN_WORKERS` 可设为 1 到 4。
+所有目录共用 `DU_TIMEOUT` 秒，最多枚举 8192 项。超时或读取失败时保留已完成的结果，
+卡片标明覆盖范围和部分未扫目录。周报和普通告警共用非阻塞锁，重叠执行时后启动的命令
+会退出。空间告警成功入队或直发后进入冷却期，冷却期内 `disk alert` 跳过目录统计。
+
+磁盘周报和空间告警在群机器人与应用私聊中使用同一张紧凑卡片。红色表示空间告警，蓝色表示周报。
+卡片按双列展示受监测的挂载点，告警盘优先。目录占用默认显示前 6 项，点开底部面板可查看其余
+排名、磁盘明细和处理建议。`TOP_N` 控制每个扫描根目录保留的排名数。多盘同时告警时交替扫描各盘，按占用合并展示。内容过长会标明省略，不会拆成多条消息。
+本地队列及文档继续使用文字记录。旧事件和资源告警沿用原有样式。
+
+未指定 SSH 地址时，周报和普通告警会携带服务器公网 IP。配置了 `SERVER_PUBLIC_IP` 时直接使用该值；未配置时
 尝试直连查询公网出口，查询失败会标为“未获取”，不会将代理出口误认为服务器 IP。
 
 告警 worker 使用企业自建应用，不使用群自定义机器人。默认只有 `critical` 事件通过
@@ -175,6 +199,7 @@ sudo pto-system-doctor systemd enable resource
 ## 验证
 
 ```bash
+python3 -B -m unittest discover -s tests
 bash tests/test_install.sh
 git diff --check
 ```

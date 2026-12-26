@@ -31,6 +31,11 @@ Use read-only system commands such as `df -h` and scoped `du` commands. Do not u
 directly sends one under a compatibility configuration.
 Avoid broad or expensive `du` scans unless the user requests consumer analysis.
 
+Use `pto-system-doctor disk hourly --mount /data:200:100` to preview local free space against
+warning and critical thresholds in GiB. It reads an optional usage snapshot without traversing
+directories. Add `--enqueue` only for an authorized notification workflow. The hourly timer
+overrides in `docs/disk-hourly.md` are opt-in.
+
 Use `pto-system-doctor disk quota status --mount /data` to check ext4 user quota support.
 When active, `disk quota list --mount /data` reads the per-UID records. Neither command runs a directory
 scan. Keep `set` and `clear` in preview mode unless the user explicitly authorizes applying a change
