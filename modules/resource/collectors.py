@@ -9,7 +9,7 @@ from typing import Any
 from modules.common import DoctorError
 
 
-TASK_ID_RE = re.compile(r"(?:task_[0-9][0-9_]*|[0-9]{4}_[0-9a-f]{8})")
+TASK_ID_RE = re.compile(r"(?:task_[0-9][0-9_]*|[0-9]{4}[0-9a-f]{8})")
 
 
 def read_numeric_file(path: Path) -> int | None:

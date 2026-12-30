@@ -133,15 +133,15 @@ class ResourceTests(unittest.TestCase):
             state = configured.taskqueue_state_dir
             running = state / "running"
             running.mkdir(parents=True)
-            valid = ("task_20261229_115959_42", "1229_0abcde99", "1229_0abcde98")
-            invalid = ("0abcde99", "1229_0abcde9", "1229_0ABCDE99", "1229_0abcde99.env")
+            valid = ("task_20261229_115959_42", "12290abcde99", "12290abcde98")
+            invalid = ("1229_0abcde99", "0abcde99", "12290abcde9", "12290ABCDE99", "12290abcde99.env")
             for pid, task_id in enumerate(valid + invalid, start=101):
                 (running / task_id).write_text("SUBMIT_USER=alice\n")
                 self.assertEqual(known_task(configured, task_id), task_id in valid)
                 # No leader in the queue record. Only the exact marker can bind a PID.
                 fake_process(proc, pid, pid, task_id, anon_kib=100, file_kib=0)
-            fake_process(proc, 201, 201, "1229_0abcde99", anon_kib=200, file_kib=0)
-            (proc / "201/environ").write_bytes(b"TASKQUEUE_TASK_ID=1229_0abcde99\xff\0")
+            fake_process(proc, 201, 201, "12290abcde99", anon_kib=200, file_kib=0)
+            (proc / "201/environ").write_bytes(b"TASKQUEUE_TASK_ID=12290abcde99\xff\0")
             tasks = attribute_tasks(read_running_tasks(state), proc)
             self.assertEqual(
                 {task.task_id: task.pids for task in tasks},
